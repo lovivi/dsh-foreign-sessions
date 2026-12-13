@@ -42,8 +42,8 @@ dsh plugin --profile web add /home/song/work/dshtest/dsh_foreign_sessions
 1. 点侧栏「外部会话」→ 打开面板
 2. 左列按 cwd 分组列出 Kimi Code 的项目与会话（本机 194 个会话 / 57 个项目）
 3. 点会话 → 右侧预览前 5 轮 + 全量体量（字数/≈tokens）
-4. 选范围（最近 50 / 100 / 全量）、确认目标目录 → 「导入到 DSH」
-5. 成功后刷新 DSH 会话列表即可看到；导进去的就是普通会话，能看、能搜、能续聊
+4. 选范围（最近 50 / 100 / 全量）、确认目标目录 → 「仅导入这条」
+5. 面板显示导入进度与结果；成功后侧边栏立即出现带标题的会话，能看、能搜、能续聊
 
 ## 自动 vs 手动
 
@@ -53,7 +53,7 @@ dsh plugin --profile web add /home/song/work/dshtest/dsh_foreign_sessions
 | 列表刷新 | **自动**（8 秒轮询） | 顶栏显示「更新于 hh:mm:ss」，也可点「刷新」 |
 | 新会话提示 | **自动** | 首开后新增的会话打 `NEW` 徽标；可勾「只看新」过滤 |
 | 导入 | **手动点按钮** | 设计如此：导入会写 DSH 会话库，默认不自动灌 |
-| 自动导入 | 未实现（可选） | 需要规则 + 去重，见下 |
+| 自动导入 | 已实现（默认关） | 规则 + 去重 + baseline，见下 |
 
 **为什么导入默认手动**：自动导入会把每个新会话都灌进 DSH（token 成本、列表噪音），且失败时难以发现。若要做自动，建议规则化：
 
@@ -92,23 +92,26 @@ Host 端注册在 `/api/foreign` 前缀下：
 | GET | `/api/foreign/agents` | 可用 Agent 列表 |
 | GET | `/api/foreign/sessions?agent=kimi-code` | 全部会话（含 cwd/标题/大小/时间） |
 | GET | `/api/foreign/turns?agent=…&id=…&limit=5` | 预览轮次 + 全量体量估算 |
-| POST | `/api/foreign/import` | `{agent,id,targetCwd,lastN,title}` → 创建 DSH 会话 |
+| POST | `/api/foreign/import` | `{agent,id,targetCwd,lastN,title}` → 创建异步任务，返回 `jobId` |
+| GET | `/api/foreign/import/status?id=…` | 单条导入进度与结果 |
+| GET | `/api/foreign/imported` | 手动 + 自动导入去重表 |
+| POST | `/api/foreign/import-project` | 整项目后台导入，返回 `jobId` |
+| GET | `/api/foreign/import-project/status?id=…` | 整项目导入进度 |
 
 ## 落盘要点（实现约束）
 
-导入不是"建个内存会话"就行，DSH 的持久化只把事件路由给**已有写句柄**的会话：
+导入使用**独立 seed + 显式持久化句柄**，不发布会话到运行时 store：
 
 ```js
-const handle = await ctx.sessionPersistence.create({
-  version: 4, id, createdAt, cwd, isSeeded: false, delegationDepth: 0, agentPreset: 'standard',
-})
-const session = ctx.sessions.create(id, { meta: { cwd } })   // 发布会话，事件开始路由到 handle
-// …append 事件…
-await handle.flush(); await handle.close()
+const session = ctx.sessions.prepare(id, { seed: events, meta: { cwd, createdAt, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' } })
+const handle = await ctx.sessionPersistence.create(session.header)
+await handle.append(session.snapshotEvents())
+await handle.flush()
+await handle.close()
+ctx.get('sessionProjectionCache')?.coldSnapshot(session.header, 0, session.snapshotEvents())
 ```
 
-少 `version: 4` 会报 `Session format version must be a non-negative safe integer`；漏掉句柄则文件根本不会出现。
-另：`workspaceRegistry` 是可选服务，需用 `ctx.inject(['workspaceRegistry'], cb)` 捕获后再登记项目。
+这样历史消息不会广播 `session/event`，回退插件等运行时消费者不会把导入历史误当成实时操作；持久化任一环节失败都会抛错，不会留下“假成功”。`workspaceRegistry` 是可选服务，需用 `ctx.inject(['workspaceRegistry'], cb)` 捕获后再登记项目。
 
 ## 子代理 / 副本的识别（避免污染）
 

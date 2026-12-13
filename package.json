@@ -1,6 +1,6 @@
 {
   "name": "dsh-foreign-sessions",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "private": false,
   "description": "Discover sessions from other local agents (Kimi Code / Claude Code / Codex) inside DSH, and import them as native DSH sessions.",
   "license": "MIT",
@@ -22,7 +22,10 @@
     "index.js",
     "lib/client.js",
     "locale",
-    "tools/repair-system-head.mjs"
+    "tools/repair-system-head.mjs",
+    "test_host.mjs",
+    "test_render.mjs",
+    "test_durability.mjs"
   ],
   "keywords": [
     "dsh",
@@ -36,7 +39,7 @@
     "migration"
   ],
   "engines": {
-    "dsh": ">=0.2.1-rc.2",
+    "dsh": ">=0.2.2-rc.5",
     "node": ">=22"
   },
   "dsh": {
@@ -46,6 +49,7 @@
     "client": {
       "platform": "web",
       "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar"
       ]
@@ -65,6 +69,6 @@
   },
   "scripts": {
     "check": "node --check index.js && node -e \"import('./index.js').then(()=>console.log('module ok'))\"",
-    "test": "node test_host.mjs 2 && node test_render.mjs"
+    "test": "node test_host.mjs 2 && node test_durability.mjs && node test_render.mjs"
   }
 }

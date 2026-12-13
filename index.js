@@ -24,6 +24,7 @@ export const inject = ['webServer', 'sessions', 'sessionPersistence']
 let wsRegistry = null
 
 const API_PREFIX = '/api/foreign'
+const DEBUG = process.env.DSH_FOREIGN_DEBUG === '1'
 const KIMI_HOME = process.env.KIMI_CODE_HOME || join(homedir(), '.kimi-code')
 
 const log = (...a) => console.log('[dsh-foreign-sessions]', ...a)
@@ -63,15 +64,67 @@ async function readJson(path) {
   }
 }
 
+// 解析结果缓存：预览、搜索、导入共用同一份解析，避免反复扫描大文件。
+// 以源文件 mtime+size 作为版本，源会话更新后自动失效。
+const turnCache = new Map()
+const TURN_CACHE_LIMIT = 64
+
+function sliceTurns(all, maxTurns = 0) {
+  const list = maxTurns > 0 ? all.slice(-maxTurns) : all
+  return list.map((t, i) => ({ ...t, n: i + 1 }))
+}
+
+async function cachedTurns(key, files, load, maxTurns = 0) {
+  const stats = await Promise.all(files.map((f) => stat(f).catch(() => null)))
+  const rev = stats.map((s) => s ? `${s.mtimeMs}:${s.size}` : 'missing').join('|')
+  let hit = turnCache.get(key)
+  if (!hit || hit.rev !== rev) {
+    const all = await load()
+    hit = { rev, all, cachedAt: Date.now() }
+    turnCache.set(key, hit)
+    while (turnCache.size > TURN_CACHE_LIMIT) {
+      const oldest = turnCache.keys().next().value
+      if (oldest === undefined) break
+      turnCache.delete(oldest)
+    }
+  }
+  return sliceTurns(hit.all, maxTurns)
+}
+
+function progressReporter(onProgress, every = 2000) {
+  if (typeof onProgress !== 'function') return () => {}
+  let count = 0
+  return () => {
+    count++
+    if (count % every === 0) onProgress({ phase: 'reading', lines: count })
+  }
+}
+
+function toEpochMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    // 兼容秒级时间戳；当前 Agent 的日志使用毫秒。
+    return value < 1e12 ? Math.round(value * 1000) : Math.round(value)
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const n = Number(value)
+    if (Number.isFinite(n)) return toEpochMs(n)
+    const t = Date.parse(value)
+    if (Number.isFinite(t)) return t
+  }
+  return null
+}
+
 /** 逐行读 wire.jsonl，抽取「提问 + 最终回答」 */
-async function readTurns(wirePath, maxTurns = 0) {
+async function readTurns(wirePath, maxTurns = 0, onProgress) {
   const exists = await stat(wirePath).then(() => true, () => false)
   if (!exists) return []
   const turns = new Map()
   const order = []
 
   const rl = createInterface({ input: createReadStream(wirePath), crlfDelay: Infinity })
+  const report = progressReporter(onProgress)
   for await (const line of rl) {
+    report()
     if (!line || (!line.includes('"turn.prompt"') && !line.includes('"context.append_loop_event"'))) continue
     let r
     try {
@@ -109,7 +162,7 @@ async function readTurns(wirePath, maxTurns = 0) {
         break
       }
     }
-    return { time: t.time, user: t.user.trim(), answer, tools: t.tools }
+    return { time: toEpochMs(t.time), user: t.user.trim(), answer, tools: t.tools }
   })
   if (maxTurns > 0) list = list.slice(-maxTurns)
   return list.map((t, i) => ({ ...t, n: i + 1 }))
@@ -156,10 +209,11 @@ const kimiAdapter = {
     rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     return rows
   },
-  async turns(sessionId, maxTurns) {
+  async turns(sessionId, maxTurns, onProgress) {
     const dir = (await kimiSessionDirs()).find((s) => s.id === sessionId)?.dir
     if (!dir) throw new Error(`session not found: ${sessionId}`)
-    return readTurns(join(dir, 'agents', 'main', 'wire.jsonl'), maxTurns)
+    const file = join(dir, 'agents', 'main', 'wire.jsonl')
+    return cachedTurns(`kimi-code:${sessionId}`, [file], () => readTurns(file, 0, onProgress), maxTurns)
   },
 }
 
@@ -219,10 +273,10 @@ const claudeAdapter = {
     rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     return rows
   },
-  async turns(sessionId, maxTurns) {
+  async turns(sessionId, maxTurns, onProgress) {
     const file = await claudeFindFile(sessionId)
     if (!file) throw new Error(`session not found: ${sessionId}`)
-    return claudeTurns(file, maxTurns)
+    return cachedTurns(`claude-code:${sessionId}`, [file], () => claudeTurns(file, 0, onProgress), maxTurns)
   },
 }
 
@@ -270,12 +324,14 @@ async function claudeHead(file) {
   return { title, cwd }
 }
 
-async function claudeTurns(file, maxTurns) {
+async function claudeTurns(file, maxTurns, onProgress) {
   const turns = []
   let cur = null
   const rl = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
+  const report = progressReporter(onProgress)
   try {
     for await (const line of rl) {
+      report()
       if (!line) continue
       let r
       try { r = JSON.parse(line) } catch { continue }
@@ -286,7 +342,7 @@ async function claudeTurns(file, maxTurns) {
         const text = claudeText(r.message?.content).trim()
         if (!text || text.startsWith('<')) continue // tool_result / 系统注入
         if (cur) turns.push(cur)
-        cur = { time: r.timestamp ? Date.parse(r.timestamp) : null, user: text, answers: [], tools: 0 }
+        cur = { time: toEpochMs(r.timestamp), user: text, answers: [], tools: 0 }
       } else if (type === 'assistant' && cur) {
         const content = r.message?.content
         const isArr = Array.isArray(content)
@@ -363,12 +419,14 @@ async function codexHead(file) {
 }
 
 /** 解析一个 rollout 文件的问答轮次。 */
-async function codexTurns(file, maxTurns) {
+async function codexTurns(file, maxTurns, onProgress) {
   const turns = []
   let cur = null
   const rl = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
+  const report = progressReporter(onProgress)
   try {
     for await (const line of rl) {
+      report()
       if (!line) continue
       let r
       try { r = JSON.parse(line) } catch { continue }
@@ -378,7 +436,7 @@ async function codexTurns(file, maxTurns) {
           const t = String(p.message || '').trim()
           if (!t || t.startsWith('<')) continue
           if (cur) turns.push(cur)
-          cur = { time: r.timestamp ? Date.parse(r.timestamp) : null, user: t, answers: [], tools: 0 }
+          cur = { time: toEpochMs(r.timestamp), user: t, answers: [], tools: 0 }
         } else if (p.type === 'agent_message' && cur) {
           const t = String(p.message || '').trim()
           if (t) cur.answers.push(t)
@@ -459,25 +517,26 @@ const codexAdapter = {
     rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     return rows
   },
-  async turns(sessionId, maxTurns) {
+  async turns(sessionId, maxTurns, onProgress) {
     const index = codexIndexCache || (await buildCodexIndex())
     const rec = index.find((r) => r.id === sessionId)
     if (!rec) throw new Error(`session not found: ${sessionId}`)
-    let all = []
-    for (const seg of rec.files) {
-      all = all.concat(await codexTurns(seg.file, 0))
-    }
-    // 分段之间可能有重叠（恢复时重放），按 user+time 去重
-    const seen = new Set()
-    all = all.filter((t) => {
-      const k = `${t.time}|${t.user.slice(0, 80)}`
-      if (seen.has(k)) return false
-      seen.add(k)
-      return true
-    })
-    all.sort((a, b) => (a.time ?? 0) - (b.time ?? 0))
-    if (maxTurns > 0) all = all.slice(-maxTurns)
-    return all.map((t, i) => ({ ...t, n: i + 1 }))
+    return cachedTurns(`codex:${sessionId}`, rec.files.map((f) => f.file), async () => {
+      let all = []
+      for (const seg of rec.files) {
+        all = all.concat(await codexTurns(seg.file, 0, onProgress))
+      }
+      // 分段之间可能有重叠（恢复时重放），按 user+time 去重
+      const seen = new Set()
+      all = all.filter((t) => {
+        const k = `${t.time}|${t.user.slice(0, 80)}`
+        if (seen.has(k)) return false
+        seen.add(k)
+        return true
+      })
+      all.sort((a, b) => (a.time ?? 0) - (b.time ?? 0))
+      return all
+    }, maxTurns)
   },
 }
 
@@ -655,11 +714,102 @@ export function normalizeCwd(input) {
   return cwd
 }
 
-export async function importSession(ctx, { agent, id, targetCwd, lastN = 0, title, force = false }) {
+export function normalizeImportedTitle(input) {
+  const cleaned = String(input || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  let out = ''
+  let bytes = 0
+  for (const ch of cleaned) {
+    const n = Buffer.byteLength(ch, 'utf8')
+    if (bytes + n > 80) break
+    out += ch
+    bytes += n
+  }
+  return out.trimEnd()
+}
+
+function yieldToEventLoop() {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+/**
+ * 构造可供 SessionStore.prepare(seed) 使用的完整事件流。
+ * 这个函数不发布 session/event：历史导入不应触发 rewind 等运行时插件。
+ */
+async function buildImportedEvents(all, { sessionId, title, head, onProgress }) {
+  const events = []
+  let clock = Number.isSafeInteger(all[0]?.time) && all[0].time >= 0 ? all[0].time : Date.now()
+  const at = (value) => {
+    const t = toEpochMs(value)
+    if (Number.isSafeInteger(t) && t >= 0) clock = Math.max(clock, t)
+    return clock
+  }
+  const add = (type, data, surfaceOp) => {
+    const event = { type, seq: events.length, time: clock, data }
+    if (surfaceOp) event.surfaceOp = typeof surfaceOp === 'object' ? surfaceOp.surfaceOp : surfaceOp
+    events.push(event)
+    return event
+  }
+
+  for (let i = 0; i < all.length; i++) {
+    const t = all[i]
+    const n = t.n
+    at(t.time)
+    add('turn/start', { turn: n })
+    add('step/start', { turn: n, step: 1 })
+    if (i === 0) {
+      add('system/message', { turn: n, step: 1, message: head }, { surfaceOp: 'append' })
+    }
+    add('user/message', {
+      id: `import-${sessionId}-${n}-u`,
+      role: 'user',
+      content: [{ type: 'text', text: t.user }],
+      source: { kind: 'user' },
+    }, { surfaceOp: 'append' })
+    add('step/end', { turn: n, step: 1 })
+    if (t.answer) {
+      add('step/start', { turn: n, step: 2 })
+      add('assistant/message', {
+        turn: n,
+        step: 2,
+        message: {
+          id: `import-${sessionId}-${n}-a`,
+          role: 'assistant',
+          content: [{ type: 'text', text: t.answer }],
+          source: { kind: 'model', provider: 'imported', model: 'foreign-session' },
+        },
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cacheReadTokens: 0 },
+        stream: [],
+      }, { surfaceOp: 'append' })
+      add('step/end', { turn: n, step: 2 })
+    }
+    add('turn/end', { turn: n, reason: { kind: 'completed' } })
+
+    // 标题固定为用户标题：不引用可被 rewind 撤回的提示词，也不会被自动标题覆盖。
+    if (i === 0 && title) {
+      add('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
+    }
+
+    if ((i + 1) % 5 === 0 || i + 1 === all.length) {
+      onProgress?.({ phase: 'writing', done: i + 1, total: all.length, message: `写入对话 ${i + 1}/${all.length} 轮` })
+      await yieldToEventLoop()
+    }
+  }
+  return events
+}
+
+/**
+ * 把外部会话写成一个 DSH 会话。
+ *
+ * 关键安全约束：
+ * - 只用 SessionStore.prepare(seed) 构造独立会话，绝不 enter/announce，避免历史事件触发运行时插件；
+ * - 持久化 create/append/flush/close 全成功才 remembered；失败即抛错，不留下“假成功”；
+ * - 持久化后 coldSnapshot，让侧边栏立即显示标题，不需要先点开。
+ */
+export async function importSession(ctx, { agent, id, targetCwd, lastN = 0, title, force = false, onProgress } = {}) {
   const adapter = adapters[agent]
   if (!adapter) throw new Error(`unknown adapter: ${agent}`)
   const cwd = normalizeCwd(targetCwd)
-  const normalizedTitle = String(title || '').trim()
+  const normalizedTitle = normalizeImportedTitle(title)
 
   if (!force) {
     const prev = await findExistingImport(agent, id).catch(() => null)
@@ -668,149 +818,181 @@ export async function importSession(ctx, { agent, id, targetCwd, lastN = 0, titl
     }
   }
 
-  const all = await adapter.turns(id, lastN || 0)
+  onProgress?.({ phase: 'reading', done: 0, total: 0, message: '正在解析源会话…' })
+  const all = await adapter.turns(id, lastN || 0, (p) => onProgress?.({ ...p, message: '正在解析源会话…' }))
   if (!all.length) throw new Error('该会话没有可导入的问答')
 
   const meta = ctx.sessions && typeof ctx.sessions === 'object' ? ctx.sessions : null
-  if (!meta) throw new Error('宿主没有 sessions 服务')
+  if (!meta?.prepare) throw new Error('宿主没有 sessions.prepare 服务')
+  if (!ctx.sessionPersistence?.create) throw new Error('宿主没有 sessionPersistence 服务')
 
-  // 目标目录不存在就建出来（否则 workspace 登记会失败，会话会落进"未分组"）
+  await mkdir(cwd, { recursive: true })
   let workspace = null
   try {
-    await mkdir(cwd, { recursive: true })
-    workspace = await wsRegistry?.create(cwd, cwd.split('/').pop() || cwd)
+    const registry = wsRegistry || ctx.workspaceRegistry
+    workspace = await registry?.create(cwd, cwd.split('/').pop() || cwd)
   } catch (e) {
     log('workspace.create 跳过:', e?.message)
   }
 
   const sessionId = `import-${agent}-${randomUUID()}`
-  const createdAt = all[0]?.time || Date.now()
-
-  // 关键：先向持久化后端 create 一个写句柄（agent-loop 也是先拿句柄再发布会话）。
-  // 没有活跃写句柄的会话不会被落盘（session-persistence 的实时写路径只路由到已有句柄）。
-  let handle = null
-  if (ctx.sessionPersistence?.create) {
-    try {
-      handle = await ctx.sessionPersistence.create({
-        version: 4,
-        id: sessionId,
-        createdAt,
-        cwd,
-        isSeeded: false,
-        delegationDepth: 0,
-        agentPreset: 'standard',
-      })
-    } catch (e) {
-      log('persistence.create 失败，退回内存会话:', e?.message)
-    }
+  const firstTime = toEpochMs(all[0]?.time)
+  const createdAt = Number.isSafeInteger(firstTime) && firstTime >= 0 ? firstTime : Date.now()
+  const head = {
+    id: `import-${sessionId}-system`,
+    role: 'system',
+    content: [],
+    source: { kind: 'system-prompt' },
   }
 
-  const session = ctx.sessions.create(sessionId, { meta: { cwd } })
+  onProgress?.({ phase: 'building', done: 0, total: all.length, message: '准备导入事件…' })
+  const seed = await buildImportedEvents(all, { sessionId, title: normalizedTitle, head, onProgress })
+
+  // prepare(seed) 会做完整 v4 关系校验，并补上普通 session/end-seed；不会发布到 store。
+  const session = meta.prepare(sessionId, {
+    seed,
+    meta: { cwd, createdAt, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
+  })
+  const events = session.snapshotEvents()
   const est = estimateTokens(all)
-  let events = 0
-  let firstUserSeq = null
 
-  const head = (await loadSystemHead().catch(() => null)) || {
-    message: { role: 'system', content: [{ type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' }] },
-  }
-  let headWritten = false
-
-  for (const t of all) {
-    const n = t.n
-    session.append('turn/start', { turn: n }); events++
-    session.append('step/start', { turn: n, step: 1 }); events++
-    if (!headWritten && head?.message) {
-      // 受保护 surface 头：必须是日志里第一个 surface 事件
-      session.append('system/message', { turn: n, step: 1, message: head.message }, { surfaceOp: 'append' }); events++
-      headWritten = true
-    }
-    const ue = session.append('user/message', {
-      role: 'user',
-      content: [{ type: 'text', text: t.user }],
-      source: { kind: 'user' },
-      id: `import-${n}-u`,
-    }, { surfaceOp: 'append' }); events++
-    if (firstUserSeq === null) firstUserSeq = ue?.seq ?? null
-    session.append('step/end', { turn: n, step: 1 }); events++
-    if (t.answer) {
-      session.append('step/start', { turn: n, step: 2 }); events++
-      session.append('assistant/message', {
-        turn: n,
-        step: 2,
-        message: {
-          role: 'assistant',
-          id: `import-${n}-a`,
-          content: [{ type: 'text', text: t.answer }],
-          source: { kind: 'model', provider: 'imported', model: agent },
-        },
-        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cacheReadTokens: 0 },
-        stream: [],
-      }, { surfaceOp: 'append' }); events++
-      session.append('step/end', { turn: n, step: 2 }); events++
-    }
-    session.append('turn/end', { turn: n, reason: { kind: 'completed' } }); events++
-  }
-
-  // 标题：写入一条 session/title，避免被"首条提示词"自动命名覆盖
-  if (title && firstUserSeq !== null) {
-    try {
-      session.append('session/title', {
-        title: (normalizedTitle || title || '').slice(0, 80),
-        messageSeqs: [firstUserSeq],
-        source: { kind: 'fallback' },
-      })
-    } catch (e) {
-      log('session/title 追加失败（忽略）:', e?.message)
-    }
-  }
-
+  onProgress?.({ phase: 'persisting', done: all.length, total: all.length + 1, message: '正在持久化会话…' })
+  const handle = await ctx.sessionPersistence.create(session.header)
   try {
-    if (handle) {
-      await handle.flush?.()
-      await handle.close?.()
-    } else {
-      await ctx.sessions.flush?.(session)
-    }
-  } catch (e) {
-    log('flush 失败:', e?.message)
-  }
-  // 导入完成后把「已发布但无 agent」的会话从 sessions store 摘掉：
-  // 否则客户端打开这条会话时 resume 会撞上 "session already exists"，发送消息直接失败。
-  try {
-    const entry = ctx.sessions.liveEntryFor?.(session)
-    if (entry && ctx.sessions.detachEntered) {
-      ctx.sessions.detachEntered(entry)
-      log('session 已从 store 摘除（等待首次打开时再 resume）:', sessionId)
-    }
-  } catch (e) {
-    log('detach 跳过:', e?.message)
+    await handle.append(events)
+    await handle.flush()
+  } finally {
+    await handle.close()
   }
 
+  // 让 session list / 标题投影立刻拿到冷启动快照，避免“点开后才显示名字”。
+  try {
+    ctx.get?.('sessionProjectionCache')?.coldSnapshot?.(session.header, 0, events)
+  } catch (e) {
+    log('projection coldSnapshot 跳过:', e?.message)
+  }
+
+  const warnings = []
   if (workspace?.attachSession) {
-    try { await workspace.attachSession(sessionId) } catch (e) { log('attachSession 跳过:', e?.message) }
+    try { await workspace.attachSession(sessionId) } catch (e) {
+      const warning = `会话已导入，但挂到项目失败：${e?.message || e}`
+      warnings.push(warning)
+      log(warning)
+    }
   }
-  await rememberImport(agent, id, { sessionId, at: Date.now(), turns: all.length, cwd }).catch(() => {})
 
+  try {
+    await rememberImport(agent, id, {
+      sessionId,
+      at: Date.now(),
+      turns: all.length,
+      cwd,
+      title: normalizedTitle,
+      sourceTitle: String(title || ''),
+    })
+  } catch (e) {
+    const warning = `会话已导入，但去重表写入失败：${e?.message || e}`
+    warnings.push(warning)
+    log(warning)
+  }
+
+  onProgress?.({ phase: 'done', done: all.length + 1, total: all.length + 1, message: '导入完成' })
   return {
     sessionId,
     agent,
     turns: all.length,
-    events,
+    events: events.length,
     chars: est.chars,
     tokens: est.tokens,
     workspace: workspace ? { id: workspace.id, title: workspace.title } : null,
-    cwd: cwd,
+    cwd,
+    title: normalizedTitle,
+    scope: 'single',
+    ...(warnings.length ? { warning: warnings.join('；') } : {}),
   }
+}
+
+// ---------------------------------------------------------------- 导入任务（单条 / 项目共用进度模型）
+
+const importJobs = new Map()
+const projectJobs = new Map()
+let jobSeq = 0
+
+function pruneJobs(map) {
+  const finished = [...map.values()].filter((j) => j.state !== 'running')
+  if (finished.length <= 100) return
+  finished.sort((a, b) => (a.finishedAt || 0) - (b.finishedAt || 0))
+  for (const job of finished.slice(0, finished.length - 100)) map.delete(job.id)
+}
+
+function newImportJob(body) {
+  const id = `ij-${++jobSeq}-${Date.now().toString(36)}`
+  const job = {
+    id,
+    kind: 'single',
+    state: 'running',
+    phase: 'queued',
+    phaseHistory: ['queued'],
+    message: '等待开始…',
+    done: 0,
+    total: 0,
+    agent: body.agent,
+    sourceId: body.id,
+    targetCwd: normalizeCwd(body.targetCwd),
+    title: body.title || '',
+    result: null,
+    error: null,
+    startedAt: Date.now(),
+    finishedAt: null,
+  }
+  importJobs.set(id, job)
+  return job
+}
+
+export function startSingleImport(ctx, body) {
+  const job = newImportJob(body)
+  ;(async () => {
+    try {
+      const result = await importSession(ctx, {
+        ...body,
+        onProgress(p) {
+          job.phase = p.phase || job.phase
+          if (job.phaseHistory.at(-1) !== job.phase) job.phaseHistory.push(job.phase)
+          job.message = p.message || job.message
+          job.done = Number(p.done) || 0
+          job.total = Number(p.total) || 0
+          if (Number.isFinite(p.lines)) job.lines = Number(p.lines)
+        },
+      })
+      job.state = 'done'
+      job.phase = 'done'
+      job.message = result.duplicate ? '已导入过（跳过）' : '导入完成'
+      job.result = result
+      log('imported', body.agent, body.id, '->', result.sessionId)
+    } catch (e) {
+      job.state = 'error'
+      job.phase = 'error'
+      job.error = String(e?.message || e)
+      job.message = '导入失败：' + job.error
+      log('import failed:', body.agent, body.id, e?.stack || e)
+    } finally {
+      job.finishedAt = Date.now()
+      pruneJobs(importJobs)
+    }
+  })()
+  return job
 }
 
 // ---------------------------------------------------------------- 项目级批量导入
 
-const projectJobs = new Map()
-let jobSeq = 0
-
 function newJob(total) {
   const id = `pj-${++jobSeq}-${Date.now().toString(36)}`
-  const job = { id, state: 'running', total, done: 0, imported: 0, skipped: 0, failed: 0, results: [], errors: [], startedAt: Date.now(), finishedAt: null }
+  const job = {
+    id, kind: 'project', state: 'running', phase: 'scanning', message: '正在扫描项目…',
+    total, done: 0, imported: 0, skipped: 0, failed: 0,
+    current: null, currentDone: 0, currentTotal: 0,
+    results: [], errors: [], startedAt: Date.now(), finishedAt: null,
+  }
   projectJobs.set(id, job)
   return job
 }
@@ -824,11 +1006,11 @@ export function startProjectImport(ctx, { agent = 'all', cwd, lastN = 0, kinds =
   const kindSet = new Set(kinds?.length ? kinds : ['main'])
 
   const pick = (row) => {
-    if (row.kind === 'sub' && !kindSet.has('sub')) return false
-    if (row.kind === 'fork' && !kindSet.has('fork')) return false
-    if (row.origin === 'exec' && !kindSet.has('exec')) return false
-    if (!kindSet.has('main') && row.kind === 'main' && row.origin !== 'exec') return false
-    return true
+    if (row.origin === 'exec') return kindSet.has('exec')
+    if (row.kind === 'sub') return kindSet.has('sub')
+    if (row.kind === 'fork') return kindSet.has('fork')
+    if (row.kind === 'unknown') return false
+    return kindSet.has('main')
   }
 
   const job = newJob(0)
@@ -849,18 +1031,36 @@ export function startProjectImport(ctx, { agent = 'all', cwd, lastN = 0, kinds =
           rows.push(r)
         }
       }
+      if (!rows.length && job.errors.length) {
+        throw new Error('项目扫描失败：' + job.errors.join('; '))
+      }
       rows.sort((x, y) => (x.updatedAt ?? 0) - (y.updatedAt ?? 0))
       job.total = rows.length
+      job.phase = rows.length ? 'importing' : 'done'
+      job.message = rows.length ? `共 ${rows.length} 条会话` : '项目下没有匹配的会话'
 
       for (const row of rows) {
         if (ctx.__foreignAbort) break
+        job.current = { agent: row.agent, id: row.id, title: row.title || row.id }
+        job.currentDone = 0
+        job.currentTotal = 0
+        job.phase = 'importing'
+        job.message = `正在导入：${row.title || row.id}`
         try {
           const prev = await findExistingImport(row.agent, row.id).catch(() => null)
           if (prev) { job.skipped++; job.done++; continue }
           const title = (titlePrefix || '') + (row.title || row.id)
-          const r = await importSession(ctx, { agent: row.agent, id: row.id, targetCwd, lastN, title })
+          const r = await importSession(ctx, {
+            agent: row.agent, id: row.id, targetCwd, lastN, title,
+            onProgress(p) {
+              job.phase = p.phase || job.phase
+              job.currentDone = Number(p.done) || 0
+              job.currentTotal = Number(p.total) || 0
+              job.message = p.message || job.message
+            },
+          })
           job.imported++
-          job.results.push({ agent: row.agent, id: row.id, title, sessionId: r.sessionId, turns: r.turns })
+          job.results.push({ agent: row.agent, id: row.id, title, sessionId: r.sessionId, turns: r.turns, ...(r.warning ? { warning: r.warning } : {}) })
         } catch (e) {
           job.failed++
           job.errors.push(`${row.agent}:${row.id}: ${e?.message}`)
@@ -868,12 +1068,18 @@ export function startProjectImport(ctx, { agent = 'all', cwd, lastN = 0, kinds =
           job.done++
         }
       }
+      job.current = null
       job.state = 'done'
+      job.phase = 'done'
+      job.message = `完成：导入 ${job.imported} · 跳过 ${job.skipped} · 失败 ${job.failed}`
     } catch (e) {
       job.state = 'error'
-      job.errors.push(String(e?.message || e))
+      job.phase = 'error'
+      job.message = String(e?.message || e)
+      job.errors.push(job.message)
     } finally {
       job.finishedAt = Date.now()
+      pruneJobs(projectJobs)
     }
   })()
 
@@ -942,6 +1148,20 @@ async function loadSystemHead() {
     }
   }
   return null
+}
+
+async function loadImportedMap() {
+  const manual = await readJsonFile(MANUAL_FILE, {})
+  const auto = await readJsonFile(join(AUTO_DIR, 'imported.json'), { imported: {} })
+  const out = {}
+  for (const [key, rec] of Object.entries(auto?.imported || {})) {
+    const sid = typeof rec === 'string' ? rec : rec?.sessionId
+    if (sid) out[key] = { sessionId: sid, at: rec?.at ?? null, source: 'auto' }
+  }
+  for (const [key, rec] of Object.entries(manual || {})) {
+    if (rec?.sessionId) out[key] = { ...rec, source: 'manual' }
+  }
+  return out
 }
 
 async function findExistingImport(agent, id) {
@@ -1149,6 +1369,11 @@ export function apply(ctx, config = {}) {
             rows = await a.list()
           }
           rows.sort((x, y) => (y.updatedAt ?? 0) - (x.updatedAt ?? 0))
+          const importedMap = await loadImportedMap()
+          for (const row of rows) {
+            const rec = importedMap[`${row.agent}:${row.id}`]
+            if (rec?.sessionId) row.importedSessionId = rec.sessionId
+          }
           const counts = { all: rows.length, main: 0, sub: 0, fork: 0, exec: 0, unknown: 0 }
           for (const r of rows) {
             if (r.kind === 'sub') counts.sub++
@@ -1166,9 +1391,22 @@ export function apply(ctx, config = {}) {
           const limit = Number(url.searchParams.get('limit') || 5)
           const a = adapters[agent]
           if (!a || !id) return send(res, 400, { error: 'agent and id required' })
-          const turns = await a.turns(id, limit)
-          const est = estimateTokens(await a.turns(id, 0))
+          const all = await a.turns(id, 0)
+          const turns = limit > 0 ? all.slice(-limit).map((t, i) => ({ ...t, n: i + 1 })) : all
+          const est = estimateTokens(all)
           return send(res, 200, { agent, id, turns, estimate: est })
+        }
+
+        if (req.method === 'GET' && path === '/imported') {
+          const imported = await loadImportedMap()
+          return send(res, 200, { imported })
+        }
+
+        if (req.method === 'GET' && path === '/import/status') {
+          const id = url.searchParams.get('id')
+          const job = importJobs.get(id)
+          if (!job) return send(res, 404, { error: 'job not found' })
+          return send(res, 200, job)
         }
 
         if (req.method === 'POST' && path === '/import-project') {
@@ -1212,7 +1450,7 @@ export function apply(ctx, config = {}) {
           return send(res, 200, { warming: true, cached: searchCache.size })
         }
 
-        if (req.method === 'GET' && path === '/debug/agent') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/agent') {
           const id = url.searchParams.get('id')
           if (!id) return send(res, 400, { error: 'id required' })
           const out = { id }
@@ -1240,7 +1478,7 @@ export function apply(ctx, config = {}) {
           return send(res, 200, out)
         }
 
-        if (req.method === 'GET' && path === '/debug/resume2') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/resume2') {
           const id = url.searchParams.get('id')
           const agents = ctx.get?.('agents')
           if (!agents?.resume) return send(res, 503, { error: 'agents.resume 不可用' })
@@ -1252,7 +1490,7 @@ export function apply(ctx, config = {}) {
           }
         }
 
-        if (req.method === 'GET' && path === '/debug/prompt') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/prompt') {
           const id = url.searchParams.get('id')
           const agents = ctx.get?.('agents')
           if (!agents?.resume) return send(res, 503, { error: 'agents.resume 不可用' })
@@ -1274,7 +1512,7 @@ export function apply(ctx, config = {}) {
           }
         }
 
-        if (req.method === 'GET' && path === '/debug/observe') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/observe') {
           const id = url.searchParams.get('id')
           const sq = ctx.get?.('sessionQuery')
           if (!sq?.observeSession) return send(res, 503, { error: 'sessionQuery 不可用' })
@@ -1290,7 +1528,7 @@ export function apply(ctx, config = {}) {
           }
         }
 
-        if (req.method === 'GET' && path === '/debug/list') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/list') {
           const sq = ctx.get?.('sessionQuery')
           if (!sq?.listSessions) return send(res, 503, { error: 'sessionQuery.listSessions 不可用' })
           try {
@@ -1312,7 +1550,7 @@ export function apply(ctx, config = {}) {
           }
         }
 
-        if (req.method === 'GET' && path === '/debug/resume') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/resume') {
           const id = url.searchParams.get('id')
           if (!id) return send(res, 400, { error: 'id required' })
           const agents = ctx.get?.('agents')
@@ -1325,7 +1563,7 @@ export function apply(ctx, config = {}) {
           }
         }
 
-        if (req.method === 'GET' && path === '/debug/read') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/read') {
           const id = url.searchParams.get('id')
           if (!id) return send(res, 400, { error: 'id required' })
           try {
@@ -1345,7 +1583,7 @@ export function apply(ctx, config = {}) {
           }
         }
 
-        if (req.method === 'POST' && path === '/debug/detach') {
+        if (DEBUG && req.method === 'POST' && path === '/debug/detach') {
           const body = await readBody(req)
           const ids = Array.isArray(body?.ids) ? body.ids : [body?.id]
           const out = []
@@ -1364,7 +1602,7 @@ export function apply(ctx, config = {}) {
           return send(res, 200, { ok: true, results: out })
         }
 
-        if (req.method === 'GET' && path === '/debug/methods') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/methods') {
           const name = url.searchParams.get('name') || 'sessions'
           const svc = name === 'sessions' ? ctx.sessions : ctx.get?.(name)
           const out = { name, has: !!svc, methods: null, own: null }
@@ -1377,7 +1615,7 @@ export function apply(ctx, config = {}) {
           return send(res, 200, out)
         }
 
-        if (req.method === 'GET' && path === '/debug/session') {
+        if (DEBUG && req.method === 'GET' && path === '/debug/session') {
           const id = url.searchParams.get('id')
           if (!id) return send(res, 400, { error: 'id required' })
           const out = { id }
@@ -1450,9 +1688,14 @@ export function apply(ctx, config = {}) {
           if (!body.agent || !body.id || !body.targetCwd) {
             return send(res, 400, { error: 'agent, id, targetCwd required' })
           }
-          const result = await importSession(ctx, body)
-          log('imported', body.agent, body.id, '->', result.sessionId)
-          return send(res, 200, result)
+          // 默认异步：立刻返回 jobId，前端轮询进度；wait=true 保留同步调用兼容。
+          if (body.wait === true) {
+            const result = await importSession(ctx, body)
+            log('imported', body.agent, body.id, '->', result.sessionId)
+            return send(res, 200, result)
+          }
+          const job = startSingleImport(ctx, body)
+          return send(res, 202, { jobId: job.id, state: job.state, phase: job.phase })
         }
 
         return send(res, 404, { error: 'not found' })

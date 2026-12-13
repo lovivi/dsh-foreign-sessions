@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.0
+- 单条导入改为**异步任务**：解析 → 写入 → 持久化 → 完成，全程进度条与耗时；项目导入显示当前会话/轮次进度
+- 修复“不知道是否已导入”：列表显示「已导入」徽标，启动时从服务端合并去重表
+- 修复“导入后标题要点开才出现”：持久化后立即 `sessionProjectionCache.coldSnapshot`，标题使用固定 `source:user`
+- 修复回退插件冲突：历史导入不再 `sessions.create/enter/announce`，因此不会向 rewind 等运行时插件广播历史 `session/event`
+- 持久化改为 fail-closed：create/append/flush/close 任一失败都不返回成功、不写去重表
+- Kimi/Claude/Codex 时间统一规范为 epoch 毫秒；预览/搜索/导入共用解析缓存，避免重复扫大文件
+- 单条/整项目按钮文案明确区分；整项目确认显示与服务器一致的 Agent/类型范围数量，不受搜索/时间/只看新影响
+- 导入完成后主动调用宿主 `sessions.refresh()`，侧边栏立即出现带标题的会话
+- 状态轮询连续失败会结束任务并提示刷新检查，不会永久禁用导入按钮
+- 调试路由默认关闭（`DSH_FOREIGN_DEBUG=1` 才启用）
+
 ## 0.7.2
 - **修复导入会话无法继续对话**：导入后会话被发布在 sessions store 里却没有 agent，客户端打开后 resume 报 `session "..." already exists`，发送消息直接失败。
   现在导入结束会把这条"已发布但无 agent"的会话从 store 摘除，只保留磁盘日志，等客户端首次打开时正常 resume。

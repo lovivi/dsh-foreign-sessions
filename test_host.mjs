@@ -11,24 +11,47 @@ const CATALOG = process.env.DSH_FORMAT_CATALOG
 const N = Number(process.argv[2] || 5)
 
 function mockCtx() {
-  const state = { routes: [], events: [], created: null, flushed: false }
-  let seq = 0
+  const state = {
+    routes: [], events: [], prepared: null, persistedHeader: null,
+    flushed: false, closed: false, coldSnapshots: [], attached: [],
+    createCalls: 0,
+  }
   const ctx = {
     effect(fn) { fn(); return () => {} },
     webServer: { register(route) { state.routes.push(route); return () => {} } },
     sessions: {
-      create(id, opts) {
-        state.created = { id, opts }
-        return { append(type, data, o = {}) {
-          const row = { type, seq: seq++, time: Date.now(), data }
-          if (o.surfaceOp) row.surfaceOp = o.surfaceOp
-          state.events.push(row)
-          return row
-        } }
+      create() { state.createCalls++; throw new Error('import must not publish a live session') },
+      prepare(id, { seed, meta }) {
+        state.prepared = { id, seed, meta }
+        const events = seed.map((e) => ({ ...e }))
+        if (events.at(-1)?.type !== 'session/end-seed') {
+          events.push({ type: 'session/end-seed', seq: events.length, time: events.at(-1)?.time || Date.now(), data: {} })
+        }
+        const header = { type: 'session', version: 4, id, ...meta }
+        return { header, snapshotEvents() { return events } }
       },
-      async flush() { state.flushed = true },
     },
-    workspaceRegistry: { async create(cwd, title) { return { id: 'ws-1', title } } },
+    sessionPersistence: {
+      async create(header) {
+        state.persistedHeader = header
+        return {
+          async append(events) { state.events = events.map((e) => ({ ...e })) },
+          async flush() { state.flushed = true },
+          async close() { state.closed = true },
+        }
+      },
+    },
+    get(name) {
+      if (name === 'sessionProjectionCache') return {
+        coldSnapshot(header, inherited, events) { state.coldSnapshots.push({ header, inherited, events }) },
+      }
+      return undefined
+    },
+    workspaceRegistry: {
+      async create(cwd, title) {
+        return { id: 'ws-1', title, async attachSession(id) { state.attached.push(id) } }
+      },
+    },
   }
   return { ctx, state }
 }
@@ -48,6 +71,7 @@ function callRoute(route, { method = 'GET', url, body }) {
 }
 
 const { sessionFormatCatalog } = await import(CATALOG)
+const { Session } = await import('/home/song/.nvm/versions/node/v22.22.2/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js')
 
 for (const [id, adapter] of Object.entries(adapters)) {
   console.log('\n' + '='.repeat(60))
@@ -75,7 +99,45 @@ for (const [id, adapter] of Object.entries(adapters)) {
   let bad = 0
   for (const ev of state.events) { try { restore.decodeRow(ev) } catch (e) { bad++; console.error('   ❌', ev.type, e.message) } }
   const cur = restore.finish()
-  console.log(`[${id}] 导入 ${result.turns} 轮 / ${result.events} 事件 / ${result.chars} 字 → ${bad ? `❌ ${bad} 个事件被拒` : `✅ codec 通过（${cur.events.length}）`}`)
+  const title = state.events.find((e) => e.type === 'session/title')
+  const firstTurnEnd = state.events.findIndex((e) => e.type === 'turn/end')
+  const titleIndex = state.events.indexOf(title)
+  const checks = {
+    '不发布 live session': state.createCalls === 0,
+    '持久化 flush': state.flushed,
+    '持久化 close': state.closed,
+    '标题冷缓存': state.coldSnapshots.length === 1,
+    '标题固定': title?.data?.source?.kind === 'user' && title.data.messageSeqs.length === 0,
+    '标题在首轮后': titleIndex > firstTurnEnd,
+    '头部一致': JSON.stringify(state.persistedHeader) === JSON.stringify({ type: 'session', version: 4, id: result.sessionId, cwd: result.cwd, createdAt: state.prepared.meta.createdAt, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' }),
+    '挂到项目': state.attached.includes(result.sessionId),
+    '时间合法': state.events.every((e) => Number.isSafeInteger(e.time) && e.time >= 0),
+  }
+  // 用真实 Session 验证 rewind 的 replace 标记可追加，且不会破坏受保护系统头。
+  try {
+    const detached = Session.create(result.sessionId, state.events, state.persistedHeader, 0, [])
+    const target = state.events.find((e) => e.type === 'user/message' && e.data.source.kind === 'user')
+    const surface = detached.surface.nodes
+    const start = surface.indexOf(target.seq)
+    detached.append('user/message', {
+      id: `rewind-${id}`, role: 'user', content: [{ type: 'text', text: '(empty message)' }], source: { kind: 'dsh-rewind' },
+    }, {
+      surfaceOp: { op: 'replace', startSeq: target.seq, endSeq: surface.at(-1) },
+      sourceEventSeqs: surface.slice(start),
+    })
+    const rr = sessionFormatCatalog.createRestore(state.persistedHeader, { recovery: 'recoverable', validation: 'current' })
+    for (const ev of detached.snapshotEvents()) rr.decodeRow(ev)
+    rr.finish()
+    checks['rewind 标记通过'] = detached.surface.nodes.includes(state.events.find((e) => e.type === 'system/message').seq)
+  } catch (e) {
+    checks['rewind 标记通过'] = false
+    console.error('   rewind 校验失败:', e.message)
+  }
+
+  const failed = []
+  for (const [name, ok] of Object.entries(checks)) if (!ok) { bad++; failed.push(name) }
+  console.log(`[${id}] 导入 ${result.turns} 轮 / ${result.events} 事件 / ${result.chars} 字 → ${bad ? `❌ ${bad} 项失败: ${failed.join(', ')}` : `✅ codec + 生命周期 + rewind 通过（${cur.events.length}）`}`)
+  if (bad) process.exitCode = 1
 }
 
 // /agents 路由

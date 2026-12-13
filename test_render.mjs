@@ -62,6 +62,9 @@ const texts = []
 const flat = texts.join(' | ')
 const checks = ['外部会话导入', '自检中', '选一条会话看预览', '只看新']
 const missing = checks.filter((c) => !flat.includes(c) && !JSON.stringify(tree).includes(c))
+const sourceChecks = ['仅导入这条', '⤓ 整项目', '正在导入', '已导入', '/import/status', 'progressTrack', 'sessionService.refresh', 'scopeCount']
+const sourceMissing = sourceChecks.filter((c) => !code.includes(c))
+if (sourceMissing.length) { console.error('❌ 缺少新 UI/接口元素:', sourceMissing.join(', ')); process.exit(1) }
 console.log('渲染文本片段:', flat.slice(0, 160))
 if (missing.length) { console.error('❌ 缺少元素:', missing.join(', ')); process.exit(1) }
 console.log('\n✅ Panel 渲染通过（无同步异常），关键元素齐全')
